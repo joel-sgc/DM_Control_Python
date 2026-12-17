@@ -10,6 +10,7 @@ or care whether that SDK is using SocketCANTransport or SerialDongleTransport
 underneath, so swapping adapters later needs no changes here.
 """
 import os
+import signal
 import sys
 import time
 
@@ -100,6 +101,8 @@ class MotorEntry:
         self.max_vel = 1.0
         self.kp = 5.0
         self.kd = 1.0
+        self.registers_read = False
+        self.register_values = {}  # DM_variable -> last value read for THIS motor
         self.t_start = time.monotonic()
         self.hist_t, self.hist_pos, self.hist_vel, self.hist_tau = [], [], [], []
 
@@ -461,6 +464,20 @@ class MainWindow(QMainWindow):
                            self.pv_target, self.pv_maxvel, self.vel_target, self.engage_check):
                 widget.blockSignals(False)
 
+        # Register table: show THIS motor's own cached values immediately
+        # (never a different motor's stale data), then do a one-time auto
+        # read the first time this motor is ever selected so the table
+        # isn't just blank. Already-read motors show instantly from cache
+        # with no extra round trip, and "Read all" still forces a refresh.
+        self._refresh_register_table(entry)
+        if not entry.registers_read:
+            self._read_all_registers()
+
+    def _refresh_register_table(self, entry):
+        for var, row in self.reg_row_for.items():
+            val = entry.register_values.get(var)
+            self.reg_table.item(row, 3).setText("" if val is None else f"{val}")
+
     def _require_selection(self):
         if self.selected_id is None or self.mc is None or self.selected_id not in self.entries:
             QMessageBox.warning(self, "No motor selected", "Select a motor first.")
@@ -542,8 +559,14 @@ class MainWindow(QMainWindow):
             return
         for var, row in self.reg_row_for.items():
             val = self.mc.read_motor_param(entry.motor, var)
-            self.reg_table.item(row, 3).setText("" if val is None else f"{val}")
+            entry.register_values[var] = val
+            # Only paint into the table if this motor is still the one
+            # selected -- avoids a slow background read clobbering the
+            # table if the user switched motors mid-refresh.
+            if self.selected_id == entry.motor.SlaveID:
+                self.reg_table.item(row, 3).setText("" if val is None else f"{val}")
             QApplication.processEvents()
+        entry.registers_read = True
 
     def _write_register(self, var, row):
         entry = self._require_selection()
@@ -556,6 +579,8 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Invalid value", f"Can't parse '{text}'.")
             return
         ok = self.mc.change_motor_param(entry.motor, var, value)
+        if ok:
+            entry.register_values[var] = value
         self.status.setText(f"Write {var.name}={value}: {'OK' if ok else 'FAILED'}")
 
     def _save_params(self):
@@ -616,6 +641,18 @@ def main():
     app = QApplication(sys.argv)
     win = MainWindow()
     win.show()
+
+    # Qt's native event loop doesn't hand control back to Python between
+    # events, so a bare SIGINT (Ctrl+C) just raises KeyboardInterrupt
+    # inside whatever Python callback happens to be running when the
+    # signal is finally noticed (our _tick, in practice) -- Qt prints the
+    # traceback and keeps running, so closeEvent (which disables every
+    # motor) never fires and a motor can be left energized. Route SIGINT
+    # through win.close() instead, so it always goes through that same
+    # safe shutdown path. The existing 50ms _tick timer is what gives
+    # Python enough opportunities to notice the signal promptly.
+    signal.signal(signal.SIGINT, lambda *_: win.close())
+
     sys.exit(app.exec())
 
 
