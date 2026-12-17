@@ -34,6 +34,55 @@ CONTROL_MODE_NAMES = {
     Control_Type.Torque_Pos: "Force-Position Hybrid",
 }
 
+# From the Damiao user manual's register appendix (RID -> description).
+REGISTER_DESCRIPTIONS = {
+    "UV_Value": "Undervoltage protection threshold",
+    "KT_Value": "Torque coefficient",
+    "OT_Value": "Overtemperature threshold",
+    "OC_Value": "Overcurrent protection threshold",
+    "ACC": "Acceleration",
+    "DEC": "Deceleration",
+    "MAX_SPD": "Maximum speed",
+    "MST_ID": "Feedback ID (defaults to 0)",
+    "ESC_ID": "Receive ID -- this motor's own CAN node ID",
+    "TIMEOUT": "Communication-loss timeout duration",
+    "CTRL_MODE": "Control mode: 1=MIT 2=Position-Velocity 3=Velocity 4=Force-Position Hybrid",
+    "Damp": "Motor viscous coefficient (read-only)",
+    "Inertia": "Motor inertia (read-only)",
+    "hw_ver": "Hardware version (reserved, read-only)",
+    "sw_ver": "Software version (read-only)",
+    "SN": "Serial number (reserved, read-only)",
+    "NPP": "Motor pole pairs (read-only)",
+    "Rs": "Motor phase resistance (read-only)",
+    "LS": "Motor phase inductance (read-only)",
+    "Flux": "Motor flux linkage (read-only)",
+    "Gr": "Gear reduction ratio (read-only)",
+    "PMAX": "Position mapping range (encoding limit, rad)",
+    "VMAX": "Speed mapping range (encoding limit, rad/s)",
+    "TMAX": "Torque mapping range (encoding limit, N*m)",
+    "I_BW": "Current loop bandwidth",
+    "KP_ASR": "Speed loop Kp",
+    "KI_ASR": "Speed loop Ki",
+    "KP_APR": "Position loop Kp",
+    "KI_APR": "Position loop Ki",
+    "OV_Value": "Overvoltage protection threshold",
+    "GREF": "Gear torque efficiency",
+    "Deta": "Speed loop damping factor",
+    "V_BW": "Speed loop filter bandwidth",
+    "IQ_c1": "Current loop gain factor",
+    "VL_c1": "Speed loop gain factor",
+    "can_br": "CAN baud rate code: 0=125k 1=200k 2=250k 3=500k 4=1M",
+    "sub_ver": "Sub-version (read-only)",
+    "u_off": "Phase U offset (read-only, calibration)",
+    "v_off": "Phase V offset (read-only, calibration)",
+    "k1": "Compensation factor 1 (read-only, calibration)",
+    "k2": "Compensation factor 2 (read-only, calibration)",
+    "m_off": "Angle offset (read-only, calibration)",
+    "dir": "Direction (read-only, calibration)",
+    "p_m": "Motor-side position, p_m (read-only)",
+    "xout": "Output shaft position, post-gearbox (read-only)",
+}
+
 TELEMETRY_WINDOW_S = 20.0
 
 
@@ -45,8 +94,10 @@ class MotorEntry:
         self.type_name = type_name
         self.engaged = False
         self.last_send = 0.0
+        self.mode = Control_Type.MIT
         self.target_pos = 0.0
         self.target_vel = 0.0
+        self.max_vel = 1.0
         self.kp = 5.0
         self.kd = 1.0
         self.t_start = time.monotonic()
@@ -189,7 +240,7 @@ class MainWindow(QMainWindow):
         self.mode_stack.addWidget(self._build_mit_panel())
         self.mode_stack.addWidget(self._build_posvel_panel())
         self.mode_stack.addWidget(self._build_vel_panel())
-        self.mode_combo.currentIndexChanged.connect(self.mode_stack.setCurrentIndex)
+        self.mode_combo.currentIndexChanged.connect(self._on_mode_combo_changed)
 
         engage_row = QHBoxLayout()
         self.engage_check = QCheckBox("Engaged (resend command periodically)")
@@ -213,6 +264,9 @@ class MainWindow(QMainWindow):
         self.mit_target = QDoubleSpinBox(); self.mit_target.setRange(-12.5, 12.5); self.mit_target.setDecimals(4)
         self.mit_kp = QDoubleSpinBox(); self.mit_kp.setRange(0, 500); self.mit_kp.setValue(5.0)
         self.mit_kd = QDoubleSpinBox(); self.mit_kd.setRange(0, 5); self.mit_kd.setValue(1.0); self.mit_kd.setSingleStep(0.1)
+        self.mit_target.valueChanged.connect(lambda v: self._set_entry_field("target_pos", v))
+        self.mit_kp.valueChanged.connect(lambda v: self._set_entry_field("kp", v))
+        self.mit_kd.valueChanged.connect(lambda v: self._set_entry_field("kd", v))
         f.addRow("Target position (rad):", self.mit_target)
         f.addRow("Kp (low = soft/compliant):", self.mit_kp)
         f.addRow("Kd (damping):", self.mit_kd)
@@ -226,6 +280,8 @@ class MainWindow(QMainWindow):
         f = QFormLayout(w)
         self.pv_target = QDoubleSpinBox(); self.pv_target.setRange(-12.5, 12.5); self.pv_target.setDecimals(4)
         self.pv_maxvel = QDoubleSpinBox(); self.pv_maxvel.setRange(0, 25); self.pv_maxvel.setValue(1.0)
+        self.pv_target.valueChanged.connect(lambda v: self._set_entry_field("target_pos", v))
+        self.pv_maxvel.valueChanged.connect(lambda v: self._set_entry_field("max_vel", v))
         f.addRow("Target position (rad):", self.pv_target)
         f.addRow("Max velocity (rad/s):", self.pv_maxvel)
         return w
@@ -234,8 +290,16 @@ class MainWindow(QMainWindow):
         w = QWidget()
         f = QFormLayout(w)
         self.vel_target = QDoubleSpinBox(); self.vel_target.setRange(-25, 25)
+        self.vel_target.valueChanged.connect(lambda v: self._set_entry_field("target_vel", v))
         f.addRow("Target velocity (rad/s):", self.vel_target)
         return w
+
+    def _set_entry_field(self, field, value):
+        """Write a control-panel widget's new value into the CURRENTLY
+        SELECTED motor's own entry -- never a shared/global value, so one
+        motor's panel can never bleed into another's commanded state."""
+        if self.selected_id is not None and self.selected_id in self.entries:
+            setattr(self.entries[self.selected_id], field, value)
 
     def _build_registers_tab(self):
         w = QWidget()
@@ -251,8 +315,8 @@ class MainWindow(QMainWindow):
         layout.addLayout(top)
 
         self.reg_table = QTableWidget()
-        self.reg_table.setColumnCount(4)
-        self.reg_table.setHorizontalHeaderLabels(["Register", "RID", "Value", ""])
+        self.reg_table.setColumnCount(5)
+        self.reg_table.setHorizontalHeaderLabels(["Register", "RID", "Description", "Value", ""])
         variables = list(DM_variable)
         self.reg_table.setRowCount(len(variables))
         self.reg_row_for = {}
@@ -261,10 +325,13 @@ class MainWindow(QMainWindow):
             rid_item = QTableWidgetItem(str(int(var)))
             rid_item.setFlags(rid_item.flags() & ~Qt.ItemIsEditable)
             self.reg_table.setItem(row, 1, rid_item)
-            self.reg_table.setItem(row, 2, QTableWidgetItem(""))
+            desc_item = QTableWidgetItem(REGISTER_DESCRIPTIONS.get(var.name, ""))
+            desc_item.setFlags(desc_item.flags() & ~Qt.ItemIsEditable)
+            self.reg_table.setItem(row, 2, desc_item)
+            self.reg_table.setItem(row, 3, QTableWidgetItem(""))
             write_btn = QPushButton("Write")
             write_btn.clicked.connect(lambda _, v=var, r=row: self._write_register(v, r))
-            self.reg_table.setCellWidget(row, 3, write_btn)
+            self.reg_table.setCellWidget(row, 4, write_btn)
             self.reg_row_for[var] = row
         self.reg_table.resizeColumnsToContents()
         layout.addWidget(self.reg_table)
@@ -303,9 +370,14 @@ class MainWindow(QMainWindow):
             self.transport.close()
             self.transport = None
             self.mc = None
-            self.entries.clear()
-            self.motor_list.clear()
+            self.selected_id = None
             self.tabs.setEnabled(False)
+            # Clear the widget (which can fire currentItemChanged
+            # mid-teardown) before clearing entries, so _on_select_motor's
+            # guard sees a selected_id that's already None rather than
+            # racing to look up an entry we're about to delete.
+            self.motor_list.clear()
+            self.entries.clear()
             self.connect_btn.setText("Connect")
             self.channel_edit.setEnabled(True)
             self.status.setText("Disconnected.")
@@ -352,19 +424,45 @@ class MainWindow(QMainWindow):
         self.motor_list.addItem(item)
 
     def _on_select_motor(self, current, _previous):
-        if current is None:
+        # current can be a stale item mid-teardown (e.g. Qt firing this
+        # signal while motor_list.clear() is tearing down selection) whose
+        # ID no longer has a live entry -- guard defensively rather than
+        # relying on signal-ordering assumptions.
+        sid = current.data(Qt.UserRole) if current is not None else None
+        if sid is None or sid not in self.entries:
             self.selected_id = None
             self.tabs.setEnabled(False)
             return
-        self.selected_id = current.data(Qt.UserRole)
+        self.selected_id = sid
         self.tabs.setEnabled(True)
         entry = self.entries[self.selected_id]
-        self.engage_check.blockSignals(True)
-        self.engage_check.setChecked(entry.engaged)
-        self.engage_check.blockSignals(False)
+
+        # Populate every control-tab widget from THIS motor's own stored
+        # state (not whatever was last displayed for a different motor) --
+        # block signals while doing so, since these widgets' change
+        # handlers write back into the *currently selected* entry, and we
+        # don't want populating the display to overwrite the very state
+        # we're populating from.
+        for widget in (self.mode_combo, self.mit_target, self.mit_kp, self.mit_kd,
+                       self.pv_target, self.pv_maxvel, self.vel_target, self.engage_check):
+            widget.blockSignals(True)
+        try:
+            self.mode_combo.setCurrentIndex(list(Control_Type).index(entry.mode))
+            self.mode_stack.setCurrentIndex(list(Control_Type).index(entry.mode))
+            self.mit_target.setValue(entry.target_pos)
+            self.mit_kp.setValue(entry.kp)
+            self.mit_kd.setValue(entry.kd)
+            self.pv_target.setValue(entry.target_pos)
+            self.pv_maxvel.setValue(entry.max_vel)
+            self.vel_target.setValue(entry.target_vel)
+            self.engage_check.setChecked(entry.engaged)
+        finally:
+            for widget in (self.mode_combo, self.mit_target, self.mit_kp, self.mit_kd,
+                           self.pv_target, self.pv_maxvel, self.vel_target, self.engage_check):
+                widget.blockSignals(False)
 
     def _require_selection(self):
-        if self.selected_id is None or self.mc is None:
+        if self.selected_id is None or self.mc is None or self.selected_id not in self.entries:
             QMessageBox.warning(self, "No motor selected", "Select a motor first.")
             return None
         return self.entries[self.selected_id]
@@ -404,13 +502,26 @@ class MainWindow(QMainWindow):
             return
         mode = self.mode_combo.currentData()
         ok = self.mc.switchControlMode(entry.motor, mode)
+        if ok:
+            entry.mode = mode
         self.status.setText(f"Switch to {CONTROL_MODE_NAMES[mode]}: {'OK' if ok else 'FAILED'}")
+
+    def _on_mode_combo_changed(self, index):
+        # Only changes the displayed panel + the SELECTED entry's remembered
+        # mode (what gets sent once engaged) -- does not itself command a
+        # mode switch on the motor; that still requires pressing "Switch".
+        self.mode_stack.setCurrentIndex(index)
+        self._set_entry_field("mode", self.mode_combo.currentData())
 
     def _mit_hold_here(self):
         entry = self._require_selection()
         if entry is None:
             return
-        self.mit_target.setValue(entry.motor.getPosition())
+        pos = entry.motor.getPosition()
+        entry.target_pos = pos
+        self.mit_target.setValue(pos)  # safe: entry here is definitely the
+                                        # currently-selected one, so this
+                                        # only ever updates its own panel
 
     def _on_engage_toggled(self, checked):
         entry = self._require_selection()
@@ -431,14 +542,14 @@ class MainWindow(QMainWindow):
             return
         for var, row in self.reg_row_for.items():
             val = self.mc.read_motor_param(entry.motor, var)
-            self.reg_table.item(row, 2).setText("" if val is None else f"{val}")
+            self.reg_table.item(row, 3).setText("" if val is None else f"{val}")
             QApplication.processEvents()
 
     def _write_register(self, var, row):
         entry = self._require_selection()
         if entry is None:
             return
-        text = self.reg_table.item(row, 2).text()
+        text = self.reg_table.item(row, 3).text()
         try:
             value = float(text) if "." in text else int(text)
         except ValueError:
@@ -470,7 +581,7 @@ class MainWindow(QMainWindow):
                 self._send_engaged_command(entry)
                 entry.last_send = now
 
-        if self.selected_id is not None:
+        if self.selected_id is not None and self.selected_id in self.entries:
             entry = self.entries[self.selected_id]
             self.pos_label.setText(f"{entry.motor.getPosition():+.4f}")
             self.vel_label.setText(f"{entry.motor.getVelocity():+.4f}")
@@ -480,14 +591,15 @@ class MainWindow(QMainWindow):
             self.tau_curve.setData(entry.hist_t, entry.hist_tau)
 
     def _send_engaged_command(self, entry):
-        mode = self.mode_combo.currentData()
-        if mode == Control_Type.MIT:
-            self.mc.controlMIT(entry.motor, self.mit_kp.value(), self.mit_kd.value(),
-                                self.mit_target.value(), 0.0, 0.0)
-        elif mode == Control_Type.POS_VEL:
-            self.mc.control_Pos_Vel(entry.motor, self.pv_target.value(), self.pv_maxvel.value())
-        elif mode == Control_Type.VEL:
-            self.mc.control_Vel(entry.motor, self.vel_target.value())
+        # Always reads the SPECIFIC entry's own stored state -- never the
+        # shared widgets, which only ever reflect whichever motor happens
+        # to be selected right now, not necessarily this one.
+        if entry.mode == Control_Type.MIT:
+            self.mc.controlMIT(entry.motor, entry.kp, entry.kd, entry.target_pos, 0.0, 0.0)
+        elif entry.mode == Control_Type.POS_VEL:
+            self.mc.control_Pos_Vel(entry.motor, entry.target_pos, entry.max_vel)
+        elif entry.mode == Control_Type.VEL:
+            self.mc.control_Vel(entry.motor, entry.target_vel)
 
     def closeEvent(self, event):
         if self.mc is not None:
