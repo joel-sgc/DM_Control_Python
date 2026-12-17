@@ -4,12 +4,12 @@ Read-only sanity check of the SocketCAN-patched DM_CAN.py against our actual
 daisy-chained pair (motor 0x01, motor 0x02, both DM10010L). No enable, no
 motion -- just register reads via the SDK's own API.
 """
-import can
 from DM_CAN import Motor, MotorControl, DM_Motor_Type, DM_variable
+from transport import SocketCANTransport
 
-bus = can.interface.Bus(channel="can0", interface="socketcan")
+transport = SocketCANTransport(channel="can0")
 try:
-    mc = MotorControl(bus)
+    mc = MotorControl(transport)
 
     motor1 = Motor(DM_Motor_Type.DM10010L, 0x01, 0x00)
     motor2 = Motor(DM_Motor_Type.DM10010L, 0x02, 0x00)
@@ -23,4 +23,4 @@ try:
         print("  TMAX:", mc.read_motor_param(m, DM_variable.TMAX))
         print("  p_m (position):", mc.read_motor_param(m, DM_variable.p_m))
 finally:
-    bus.shutdown()
+    transport.close()

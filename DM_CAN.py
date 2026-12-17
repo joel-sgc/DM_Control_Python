@@ -3,7 +3,6 @@ import numpy as np
 from enum import IntEnum
 from struct import unpack
 from struct import pack
-import can
 
 
 class Motor:
@@ -72,20 +71,19 @@ class MotorControl:
                    # H3510            DMG62150      DMH6220
                    [12.5 , 280 , 1],[12.5 , 45 , 10],[12.5 , 45 , 10]]
 
-    def __init__(self, bus):
+    def __init__(self, transport):
         """
         define MotorControl object 定义电机控制对象
 
-        PATCHED to talk directly over a python-can SocketCAN bus instead of a
-        serial port -- our hardware (Microchip CAN BUS Analyzer, mcba_usb
-        driver) presents as a native Linux SocketCAN interface, not as the
-        virtual COM port the original Damiao USB-CAN dongle emulates. No
-        serial framing/open/close needed; the caller just hands us an
-        already-open can.BusABC (e.g. can.interface.Bus(channel="can0",
-        interface="socketcan")).
-        :param bus: python-can BusABC instance 已打开的 python-can 总线对象
+        PATCHED to talk through a pluggable Transport (see transport.py)
+        instead of owning a serial port directly. Pass a SocketCANTransport
+        (our Microchip CAN BUS Analyzer / mcba_usb hardware) or a
+        SerialDongleTransport (Damiao's own official USB-CAN dongle) --
+        everything below this point is transport-agnostic, so switching
+        adapters later never requires touching this file again.
+        :param transport: a transport.Transport instance
         """
-        self.bus = bus
+        self.transport = transport
         self.motors_map = dict()
 
     def controlMIT(self, DM_Motor, kp: float, kd: float, q: float, dq: float, tau: float):
@@ -240,23 +238,17 @@ class MotorControl:
         self.recv()  # receive the data from serial port
 
     def recv(self):
-        # Drain whatever real CAN frames are already waiting -- SocketCAN
-        # hands us parsed Message objects directly, no byte-stream framing
-        # to reassemble. CMD is hardcoded to 0x11 ("data") since that's the
-        # only CMD value the original serial protocol's packet handlers
-        # ever acted on; every real CAN frame is equivalent to that case.
-        while True:
-            msg = self.bus.recv(timeout=0)
-            if msg is None:
-                break
-            self.__process_packet(bytes(msg.data), msg.arbitration_id, 0x11)
+        # Drain whatever frames the transport has waiting and hand them to
+        # the same packet processing as before -- unchanged regardless of
+        # which Transport is plugged in.
+        for arbitration_id, data, cmd in self.transport.poll_frames():
+            if cmd == 0x11:
+                self.__process_packet(data, arbitration_id, cmd)
 
     def recv_set_param_data(self):
-        while True:
-            msg = self.bus.recv(timeout=0)
-            if msg is None:
-                break
-            self.__process_set_param_packet(bytes(msg.data), msg.arbitration_id, 0x11)
+        for arbitration_id, data, cmd in self.transport.poll_frames():
+            if cmd == 0x11:
+                self.__process_set_param_packet(data, arbitration_id, cmd)
 
     def __process_packet(self, data, CANID, CMD):
         if CMD == 0x11:
@@ -333,15 +325,14 @@ class MotorControl:
         """
         send data to the motor 发送数据到电机
 
-        PATCHED: motor_id/data were previously wrapped in a 30-byte serial
-        frame for the USB-CAN dongle's own protocol; on SocketCAN they're
-        just the real CAN arbitration ID and 8-byte payload directly.
+        PATCHED to delegate framing (or lack thereof) to whichever
+        Transport is plugged in, instead of building the serial dongle's
+        30-byte frame here directly.
         :param motor_id:
         :param data:
         :return:
         """
-        msg = can.Message(arbitration_id=int(motor_id), data=bytes(data), is_extended_id=False)
-        self.bus.send(msg)
+        self.transport.send_frame(int(motor_id), bytes(data))
 
     def __read_RID_param(self, Motor, RID):
         can_id_l = Motor.SlaveID & 0xff #id low 8 bits
