@@ -3,6 +3,7 @@ import numpy as np
 from enum import IntEnum
 from struct import unpack
 from struct import pack
+import can
 
 
 class Motor:
@@ -64,9 +65,6 @@ class Motor:
 
 
 class MotorControl:
-    send_data_frame = np.array(
-        [0x55, 0xAA, 0x1e, 0x03, 0x01, 0x00, 0x00, 0x00, 0x0a, 0x00, 0x00, 0x00, 0x00, 0, 0, 0, 0, 0x00, 0x08, 0x00,
-         0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0x00], np.uint8)
     #                4310           4310_48        4340           4340_48
     Limit_Param = [[12.5, 30, 10], [12.5, 50, 10], [12.5, 8, 28], [12.5, 10, 28],
                    # 6006           8006           8009            10010L         10010
@@ -74,18 +72,21 @@ class MotorControl:
                    # H3510            DMG62150      DMH6220
                    [12.5 , 280 , 1],[12.5 , 45 , 10],[12.5 , 45 , 10]]
 
-    def __init__(self, serial_device):
+    def __init__(self, bus):
         """
         define MotorControl object 定义电机控制对象
-        :param serial_device: serial object 串口对象
+
+        PATCHED to talk directly over a python-can SocketCAN bus instead of a
+        serial port -- our hardware (Microchip CAN BUS Analyzer, mcba_usb
+        driver) presents as a native Linux SocketCAN interface, not as the
+        virtual COM port the original Damiao USB-CAN dongle emulates. No
+        serial framing/open/close needed; the caller just hands us an
+        already-open can.BusABC (e.g. can.interface.Bus(channel="can0",
+        interface="socketcan")).
+        :param bus: python-can BusABC instance 已打开的 python-can 总线对象
         """
-        self.serial_ = serial_device
+        self.bus = bus
         self.motors_map = dict()
-        self.data_save = bytes()  # save data
-        if self.serial_.is_open:  # open the serial port
-            print("Serial port is open")
-            serial_device.close()
-        self.serial_.open()
 
     def controlMIT(self, DM_Motor, kp: float, kd: float, q: float, dq: float, tau: float):
         """
@@ -239,23 +240,23 @@ class MotorControl:
         self.recv()  # receive the data from serial port
 
     def recv(self):
-        # 把上次没有解析完的剩下的也放进来
-        data_recv = b''.join([self.data_save, self.serial_.read_all()])
-        packets = self.__extract_packets(data_recv)
-        for packet in packets:
-            data = packet[7:15]
-            CANID = (packet[6] << 24) | (packet[5] << 16) | (packet[4] << 8) | packet[3]
-            CMD = packet[1]
-            self.__process_packet(data, CANID, CMD)
+        # Drain whatever real CAN frames are already waiting -- SocketCAN
+        # hands us parsed Message objects directly, no byte-stream framing
+        # to reassemble. CMD is hardcoded to 0x11 ("data") since that's the
+        # only CMD value the original serial protocol's packet handlers
+        # ever acted on; every real CAN frame is equivalent to that case.
+        while True:
+            msg = self.bus.recv(timeout=0)
+            if msg is None:
+                break
+            self.__process_packet(bytes(msg.data), msg.arbitration_id, 0x11)
 
     def recv_set_param_data(self):
-        data_recv = self.serial_.read_all()
-        packets = self.__extract_packets(data_recv)
-        for packet in packets:
-            data = packet[7:15]
-            CANID = (packet[6] << 24) | (packet[5] << 16) | (packet[4] << 8) | packet[3]
-            CMD = packet[1]
-            self.__process_set_param_packet(data, CANID, CMD)
+        while True:
+            msg = self.bus.recv(timeout=0)
+            if msg is None:
+                break
+            self.__process_set_param_packet(bytes(msg.data), msg.arbitration_id, 0x11)
 
     def __process_packet(self, data, CANID, CMD):
         if CMD == 0x11:
@@ -331,14 +332,16 @@ class MotorControl:
     def __send_data(self, motor_id, data):
         """
         send data to the motor 发送数据到电机
+
+        PATCHED: motor_id/data were previously wrapped in a 30-byte serial
+        frame for the USB-CAN dongle's own protocol; on SocketCAN they're
+        just the real CAN arbitration ID and 8-byte payload directly.
         :param motor_id:
         :param data:
         :return:
         """
-        self.send_data_frame[13] = motor_id & 0xff
-        self.send_data_frame[14] = (motor_id >> 8)& 0xff  #id high 8 bits
-        self.send_data_frame[21:29] = data
-        self.serial_.write(bytes(self.send_data_frame.T))
+        msg = can.Message(arbitration_id=int(motor_id), data=bytes(data), is_extended_id=False)
+        self.bus.send(msg)
 
     def __read_RID_param(self, Motor, RID):
         can_id_l = Motor.SlaveID & 0xff #id low 8 bits
@@ -454,28 +457,6 @@ class MotorControl:
                 if RID in self.motors_map[Motor.SlaveID].temp_param_dict:
                     return self.motors_map[Motor.SlaveID].temp_param_dict[RID]
         return None
-
-    # -------------------------------------------------
-    # Extract packets from the serial data
-    def __extract_packets(self, data):
-        frames = []
-        header = 0xAA
-        tail = 0x55
-        frame_length = 16
-        i = 0
-        remainder_pos = 0
-
-        while i <= len(data) - frame_length:
-            if data[i] == header and data[i + frame_length - 1] == tail:
-                frame = data[i:i + frame_length]
-                frames.append(frame)
-                i += frame_length
-                remainder_pos = i
-            else:
-                i += 1
-        self.data_save = data[remainder_pos:]
-        return frames
-
 
 def LIMIT_MIN_MAX(x, min, max):
     if x <= min:

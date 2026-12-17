@@ -1,0 +1,9 @@
+[project]
+name = "damiao-sdk"
+version = "0.1.0"
+description = "Damiao motor control SDK, patched to talk directly to SocketCAN instead of a serial-port USB-CAN dongle"
+requires-python = ">=3.14"
+dependencies = [
+    "numpy>=2.5.5",
+    "python-can>=4.6.1",
+]
