@@ -6,6 +6,7 @@ requires-python = ">=3.14"
 dependencies = [
     "numpy>=2.5.5",
     "pyqtgraph>=0.14.0",
+    "pyserial>=3.5",
     "pyside6>=6.12.1",
     "python-can>=4.6.1",
 ]

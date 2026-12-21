@@ -26,7 +26,7 @@ from PySide6.QtWidgets import (
 import pyqtgraph as pg
 
 from DM_CAN import Motor, MotorControl, DM_Motor_Type, DM_variable, Control_Type
-from transport import SocketCANTransport
+from transport import SlcanTransport
 
 CONTROL_MODE_NAMES = {
     Control_Type.MIT: "MIT",
@@ -168,8 +168,8 @@ class MainWindow(QMainWindow):
 
     def _build_connection_bar(self):
         row = QHBoxLayout()
-        row.addWidget(QLabel("CAN channel:"))
-        self.channel_edit = QLineEdit("can0")
+        row.addWidget(QLabel("Serial port:"))
+        self.channel_edit = QLineEdit("/dev/ttyACM0")
         self.channel_edit.setFixedWidth(120)
         row.addWidget(self.channel_edit)
         self.connect_btn = QPushButton("Connect")
@@ -356,7 +356,7 @@ class MainWindow(QMainWindow):
     def _toggle_connect(self):
         if self.mc is None:
             try:
-                self.transport = SocketCANTransport(channel=self.channel_edit.text().strip())
+                self.transport = SlcanTransport(port=self.channel_edit.text().strip())
                 self.mc = MotorControl(self.transport)
             except Exception as e:
                 QMessageBox.critical(self, "Connect failed", str(e))
