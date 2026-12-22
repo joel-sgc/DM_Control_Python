@@ -9,4 +9,5 @@ dependencies = [
     "pyserial>=3.5",
     "pyside6>=6.12.1",
     "python-can>=4.6.1",
+    "viser>=1.1.1",
 ]
